@@ -3,206 +3,96 @@ import pandas as pd
 from pathlib import Path
 from datetime import date
 from io import BytesIO
-from scheduler import build_schedule
+from scheduler import load_workbook_tables, build_am_schedule
 
 st.set_page_config(
-    page_title="RotationOps Scheduler",
+    page_title="ATL Employee Scheduler 3.1",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-st.title("RotationOps Scheduler")
-st.caption("AM / PM Continuous Coverage  •  3:45 AM – 11:00 PM")
+st.title("ATL Employee Scheduler 3.1")
+st.caption("43-position plan  •  AM engine  •  3:45 AM – 11:00 PM coverage")
 
-WORKBOOK_PATH = Path(__file__).parent / "RotationOps_v1.1_Coverage_Rules.xlsx"
+WORKBOOK_PATH = Path(__file__).parent / "ATL_Employee_Scheduler_3.1.xlsx"
 
-# --------------------------------------------------
-# Sidebar
-# --------------------------------------------------
 st.sidebar.header("Schedule Controls")
 selected_date = st.sidebar.date_input("Select Schedule Date", value=date.today())
+surveys_needed = st.sidebar.selectbox("AM Surveys Needed?", ["Y", "N"]) == "Y"
 run_button = st.sidebar.button("Run Schedule", type="primary")
 st.sidebar.divider()
+st.sidebar.caption("Using ATL Employee Scheduler 3.1 — 43 client-required slots.")
 st.sidebar.caption("Overnight will be added later.")
-st.sidebar.caption("Week simulation comes after daily engine is stable.")
+
 
 @st.cache_data
-def load_data():
+def load_tables():
     if not WORKBOOK_PATH.exists():
         return None
-    return {
-        "employees": pd.read_excel(WORKBOOK_PATH, sheet_name="Employee Master"),
-        "positions": pd.read_excel(WORKBOOK_PATH, sheet_name="Position Library"),
-    }
+    return load_workbook_tables(str(WORKBOOK_PATH))
 
-data = load_data()
+
+data = load_tables()
 
 st.header("1. Selected Date")
 st.write(f"**{selected_date.strftime('%A, %B %d, %Y')}**")
 
 if data is None:
-    st.error("Workbook not found.")
+    st.error("3.1 workbook not found. Place ATL_Employee_Scheduler_3.1.xlsx next to app.py.")
     st.stop()
 
-c1, c2 = st.columns(2)
+positions = data["positions"]
+employees = data["employees"]
+relief = data["relief"]
+
+c1, c2, c3 = st.columns(3)
 with c1:
-    st.metric("Employees in Master", len(data["employees"]))
+    st.metric("Active employees", len(employees))
 with c2:
-    tier1 = data["positions"][data["positions"]["Tier"] == "Tier 1"]
-    st.metric("Tier 1 Positions", len(tier1))
+    st.metric("Client-required positions", len(positions))
+with c3:
+    hard = positions["Start of Day Rule"].astype(str).str.contains("HARD 3:45", case=False, na=False)
+    st.metric("HARD 3:45 OPEN posts", int(hard.sum()))
 
 st.divider()
-
-# --------------------------------------------------
-# Helpers for export and area views
-# --------------------------------------------------
-def to_excel_bytes(board: pd.DataFrame, date_str: str) -> bytes:
-    output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        # Full board
-        board.to_excel(writer, sheet_name="Full Board", index=False)
-
-        # One sheet per Area (mirrors how leads think about the day)
-        for area, group in board.groupby("Area", sort=False):
-            safe_name = str(area)[:28].replace("/", "-")
-            cols = [c for c in [
-                "Pos #", "Position Name", "Tier",
-                "Assigned Employee", "Shift", "Assigned Lunch",
-                "Break Relief Agent", "Relief From Position", "Relief Lunch",
-                "Handoff / Notes", "Status"
-            ] if c in group.columns]
-            group[cols].to_excel(writer, sheet_name=safe_name or "Area", index=False)
-
-        # Divest-only sheet
-        divest = board[board["Position Name"].astype(str).str.contains("Divest", na=False)]
-        if len(divest) > 0:
-            divest.to_excel(writer, sheet_name="Divesting", index=False)
-
-    return output.getvalue()
-
-
-def style_status(val):
-    val = str(val)
-    if "OK" in val:
-        return "background-color: #C6EFCE; color: #006100"
-    if "NO RELIEF" in val or "UNFILLED" in val or "HARD FAIL" in val:
-        return "background-color: #FFC7CE; color: #9C0006"
-    if "SAME LUNCH" in val:
-        return "background-color: #FFEB9C; color: #9C5700"
-    return ""
-
-
-# --------------------------------------------------
-# Main generation
-# --------------------------------------------------
-st.header("2. Generated Schedule")
+st.header("2. Schedule Generation")
 
 if run_button:
-    with st.spinner("Building schedule …"):
-        board = build_schedule(data["employees"], data["positions"])
+    board = build_am_schedule(
+        employees=employees,
+        positions=positions,
+        relief_guide=relief,
+        surveys_needed=surveys_needed,
+    )
 
-    st.success("Schedule created (Engine v4)")
+    unfilled = int((board["Status"] == "UNFILLED").sum())
+    flags = board[~board["Status"].astype(str).isin(["OK", "OK — Rover", "SURVEYS OFF"])]
 
-    # ----- Summary metrics -----
-    st.subheader("Quick Summary")
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        ok = len(board[board["Status"].astype(str).str.contains("OK", na=False)])
-        st.metric("OK", ok)
-    with m2:
-        no_relief = len(board[board["Status"].astype(str).str.contains("NO RELIEF", na=False)])
-        st.metric("NO RELIEF", no_relief)
-    with m3:
-        unfilled = len(board[board["Status"].astype(str).str.contains("UNFILLED", na=False)])
-        st.metric("UNFILLED", unfilled)
-    with m4:
-        divest = board[board["Position Name"].astype(str).str.contains("Divest", na=False)]
-        divest_ok = len(divest[divest["Status"].astype(str).str.contains("OK", na=False)])
-        st.metric("Divest Covered", f"{divest_ok} / {len(divest)}")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Posts generated", len(board))
+    m2.metric("UNFILLED", unfilled)
+    m3.metric("Needs review", int(len(flags)))
 
-    # ----- Export button (top of results) -----
-    date_str = selected_date.strftime("%Y-%m-%d")
-    excel_bytes = to_excel_bytes(board, date_str)
+    st.subheader("Full Coverage Board")
+    st.dataframe(board, use_container_width=True, hide_index=True)
+
+    if len(flags) > 0:
+        st.subheader("Rows that need review")
+        st.dataframe(flags, use_container_width=True, hide_index=True)
+
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        board.to_excel(writer, sheet_name="AM Coverage Board", index=False)
+        for area, group in board.groupby("Area", sort=False):
+            safe = str(area)[:28].replace("/", "-")
+            group.to_excel(writer, sheet_name=safe or "Area", index=False)
     st.download_button(
-        label="📥 Download Excel Assignment Sheet",
-        data=excel_bytes,
-        file_name=f"CXR_Daily_Assignment_{date_str}.xlsx",
+        "Download AM Coverage Board",
+        data=output.getvalue(),
+        file_name=f"AM_Coverage_{selected_date.isoformat()}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary"
     )
-
-    st.caption("The Excel file contains: Full Board + one sheet per Work Area + a Divesting sheet.")
-
-    # ----- Lunch balance -----
-    with st.expander("Lunch Window Balance", expanded=False):
-        lunch_counts = board[board["Assigned Lunch"] != ""]["Assigned Lunch"].value_counts().sort_index()
-        st.bar_chart(lunch_counts)
-
-    # ----- Problems first -----
-    problems = board[
-        board["Status"].astype(str).str.contains("NO RELIEF|UNFILLED|HARD FAIL|fallback", case=False, na=False)
-    ]
-    if len(problems) > 0:
-        st.error(f"{len(problems)} position(s) need attention")
-        st.dataframe(problems, use_container_width=True, height=min(400, 40 + 35 * len(problems)))
-
-    # ----- Area-by-Area view (mirrors lead sheet) -----
-    st.subheader("Assignment by Work Area")
-    st.caption("This layout follows the same work areas your lead agents use on the CXR Daily Assignment Sheet.")
-
-    # Preferred display order of areas (matches the Word doc flow as closely as possible)
-    area_order = [
-        "Main Security Checkpoint",
-        "Atrium",
-        "South Security Checkpoint",
-        "North Security Checkpoint",
-        "Lower North Security Checkpoint",
-        "AGT Level",
-        "Information Desk",
-    ]
-
-    # Add any extra areas that appear
-    all_areas = list(board["Area"].dropna().unique())
-    for a in all_areas:
-        if a not in area_order:
-            area_order.append(a)
-
-    for area in area_order:
-        area_df = board[board["Area"] == area]
-        if len(area_df) == 0:
-            continue
-
-        with st.expander(f"📍 {area}  ({len(area_df)} positions)", expanded=True):
-            # Split Tier 1 (Primary feel) vs lower (Secondary feel)
-            primary = area_df[area_df["Tier"] == "Tier 1"]
-            secondary = area_df[area_df["Tier"] != "Tier 1"]
-
-            cols = [c for c in [
-                "Pos #", "Position Name", "Tier",
-                "Assigned Employee", "Shift", "Assigned Lunch",
-                "Break Relief Agent", "Relief From Position", "Relief Lunch", "Status"
-            ] if c in area_df.columns]
-
-            if len(primary) > 0:
-                st.markdown("**PRIMARY (Tier 1)**")
-                st.dataframe(primary[cols], use_container_width=True, hide_index=True)
-
-            if len(secondary) > 0:
-                st.markdown("**SECONDARY / SUPPORT (Tier 2–4)**")
-                st.dataframe(secondary[cols], use_container_width=True, hide_index=True)
-
-    # ----- Full board at bottom -----
-    with st.expander("Full Board (all positions)", expanded=False):
-        st.dataframe(board, use_container_width=True, height=500)
-
-    st.info(
-        "Engine v4 rules in effect:\n"
-        "- All 7 Divest positions open with 3:45 AM staff when available\n"
-        "- Lunch times are balanced within each shift\n"
-        "- Break relief stays in the same work Area\n"
-        "- Relief prefers Tier 4 → Tier 3 → Tier 2"
-    )
-
 else:
-    st.info("Select a date and click **Run Schedule** to generate a new schedule.")
+    st.write("Select the date, set the survey flag, then click **Run Schedule**.")
+    st.write("The board will list all 43 positions with assigned names and named break-relief positions.")

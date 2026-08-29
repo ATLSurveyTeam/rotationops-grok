@@ -1,291 +1,319 @@
 """
-RotationOps scheduling engine – Version 4
-- All 7 Divest positions hard-covered by 3:45 AM staff when available
-- Lunch windows balanced within each shift
-- Break relief: same Area only, prefer Tier 4 → Tier 3 → Tier 2
+ATL Employee Scheduler 3.1 — AM engine (first Streamlit version)
+
+Rules encoded from ATL_Employee_Scheduler_3.1:
+- Fill all 43 Client Required slots.
+- HARD 3:45 OPEN posts must open with 3:45 AM staff.
+- START 5:45 posts start with 5:45 AM staff.
+- Leads are excluded from posts and from break relief.
+- Mentors + trainees stay together later; first version keeps them off split posts.
+- Survey seats fill only when surveys_needed is True.
+- Break relief follows Break Relief Guide (Primary → Secondary → Tertiary).
+- Relief person must have a different lunch window than the person they cover.
 """
 
-import pandas as pd
 from collections import defaultdict
+import pandas as pd
 
 
-def get_lunch_options(shift: str) -> list[str]:
-    mapping = {
-        "3:45 AM": ["8:00 AM", "9:00 AM"],
-        "5:45 AM": ["9:00 AM", "10:00 AM"],
-        "12:15 PM": ["4:00 PM", "5:00 PM"],
-        "2:00 PM": ["6:00 PM", "7:00 PM"],
-        "9:15 PM": ["1:00 AM", "2:00 AM"],
-    }
-    return mapping.get(str(shift).strip(), ["12:00 PM"])
+LUNCH_BY_SHIFT = {
+    "3:45 AM": ["8:00 AM", "9:00 AM"],
+    "5:45 AM": ["9:00 AM", "10:00 AM"],
+    "12:15 PM": ["4:00 PM", "5:00 PM"],
+    "2:00 PM": ["6:00 PM", "7:00 PM"],
+}
 
 
-def pick_balanced_lunch(shift: str, lunch_counts: dict) -> str:
-    """Pick the lunch window that has been used least so far for this shift."""
-    options = get_lunch_options(shift)
-    # Choose the option with the lowest current count
-    best = min(options, key=lambda t: lunch_counts.get(t, 0))
-    lunch_counts[best] = lunch_counts.get(best, 0) + 1
+def _norm(val) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    return str(val).strip()
+
+
+def _yes(val) -> bool:
+    return _norm(val).upper() in {"Y", "YES", "TRUE", "1"}
+
+
+def pick_lunch(shift: str, counts: dict) -> str:
+    options = LUNCH_BY_SHIFT.get(_norm(shift), ["12:00 PM"])
+    best = min(options, key=lambda t: counts.get(t, 0))
+    counts[best] = counts.get(best, 0) + 1
     return best
 
 
-def build_schedule(employees: pd.DataFrame, positions: pd.DataFrame) -> pd.DataFrame:
+def load_workbook_tables(path: str) -> dict:
+    positions = pd.read_excel(path, sheet_name="Position Library")
+    positions.columns = [str(c).strip() for c in positions.columns]
+    positions = positions.dropna(subset=["Position"]).copy()
+
+    relief = pd.read_excel(path, sheet_name="Break Relief Guide")
+    relief.columns = [str(c).strip() for c in relief.columns]
+
+    employees = pd.read_excel(path, sheet_name="Employee Master")
+    employees.columns = [str(c).strip() for c in employees.columns]
+    employees = employees[employees["Active"].map(_yes)].copy()
+
+    return {
+        "positions": positions,
+        "relief": relief,
+        "employees": employees,
+    }
+
+
+def _needs_divest(position_name: str) -> bool:
+    return "divest" in position_name.lower()
+
+
+def _needs_info(position_name: str) -> bool:
+    return "information desk" in position_name.lower()
+
+
+def _needs_main_inside(position_name: str) -> bool:
+    return "inside center" in position_name.lower()
+
+
+def _eligible_for_position(emp: pd.Series, position_name: str) -> bool:
+    if _yes(emp.get("Lead")):
+        return False
+    if _needs_divest(position_name) and not _yes(emp.get("Divest")):
+        return False
+    if _needs_info(position_name) and not _yes(emp.get("Information Desk")):
+        return False
+    if _needs_main_inside(position_name) and not _yes(emp.get("Main Inside")):
+        return False
+    return True
+
+
+def build_am_schedule(
+    employees: pd.DataFrame,
+    positions: pd.DataFrame,
+    relief_guide: pd.DataFrame,
+    surveys_needed: bool = True,
+) -> pd.DataFrame:
     emp = employees.copy()
     pos = positions.copy()
+    guide = relief_guide.copy()
 
     emp.columns = [str(c).strip() for c in emp.columns]
     pos.columns = [str(c).strip() for c in pos.columns]
+    guide.columns = [str(c).strip() for c in guide.columns]
 
-    if "Active" in emp.columns:
-        emp = emp[emp["Active"].astype(str).str.upper().isin(["Y", "YES", "TRUE", "1"])].copy()
+    # Leads never take posts
+    staff = emp[~emp["Lead"].map(_yes)].copy()
 
-    id_col = "Employee ID"
-    name_col = "Employee Name" if "Employee Name" in emp.columns else "Name"
-    shift_col = "Shift"
+    am_345 = staff[staff["Shift"].map(_norm) == "3:45 AM"].copy()
+    am_545 = staff[staff["Shift"].map(_norm) == "5:45 AM"].copy()
 
-    DIVEST_IDS = {46, 47, 48, 49, 50, 51, 52}
+    used = set()
+    lunch_counts = defaultdict(int)
+    assignment = {}  # position name -> dict
 
-    # Priority: Divest first, then other Tier 1, then lower
-    def pos_priority(row):
-        pid = row["Position #"]
-        tier = str(row.get("Tier", ""))
-        if pid in DIVEST_IDS:
-            return 0
-        if tier == "Tier 1":
-            return 1
-        if tier == "Tier 2":
-            return 2
-        if tier == "Tier 3":
-            return 3
-        return 4
-
-    pos = pos.copy()
-    pos["_priority"] = pos.apply(pos_priority, axis=1)
-    pos = pos.sort_values(["_priority", "Position #"])
-
-    emp_345 = emp[emp[shift_col].astype(str).str.strip() == "3:45 AM"].copy().reset_index(drop=True)
-    emp_545 = emp[emp[shift_col].astype(str).str.strip() == "5:45 AM"].copy().reset_index(drop=True)
-    emp_other = emp[~emp[shift_col].astype(str).str.strip().isin(["3:45 AM", "5:45 AM"])].copy().reset_index(drop=True)
-
-    used_ids = set()
-    results = []
-    lunch_counts = defaultdict(int)  # global balance across the day
-
-    def take_from_pool(pool: pd.DataFrame, preferred_shift_name: str | None = None):
-        """Return (row, shift, remaining_pool) or (None, None, pool)."""
+    def take_eligible(pool: pd.DataFrame, position_name: str):
         for idx, row in pool.iterrows():
-            eid = row[id_col]
-            if eid in used_ids:
+            eid = row["Employee ID"]
+            if eid in used:
                 continue
-            used_ids.add(eid)
-            shift = preferred_shift_name or str(row[shift_col]).strip()
-            return row, shift, pool.drop(idx).reset_index(drop=True)
-        return None, None, pool
+            if not _eligible_for_position(row, position_name):
+                continue
+            used.add(eid)
+            return row
+        return None
 
-    # --------------------------------------------------
-    # 1. HARD RULE: All 7 Divest positions open with 3:45 AM
-    # --------------------------------------------------
-    divest_positions = pos[pos["Position #"].isin(DIVEST_IDS)]
+    # Sort: HARD 3:45 first, then START 5:45, then optional, surveys last
+    def start_rank(rule: str) -> int:
+        r = _norm(rule).upper()
+        if "HARD 3:45" in r:
+            return 0
+        if "START 5:45" in r:
+            return 1
+        if "SURVEY" in r:
+            return 3
+        return 2
 
-    for _, p in divest_positions.iterrows():
-        pos_id = p["Position #"]
-        area = str(p.get("Area", "")).strip()
-        pname = p.get("Position Name", "Divest")
-        tier = p.get("Tier", "Tier 1")
+    pos["_rank"] = pos["Start of Day Rule"].map(start_rank)
+    pos = pos.sort_values(["_rank", "Display Order"])
 
-        opener, opener_shift, emp_345 = take_from_pool(emp_345, "3:45 AM")
+    for _, p in pos.iterrows():
+        pname = _norm(p["Position"])
+        area = _norm(p.get("Area"))
+        rule = _norm(p.get("Start of Day Rule"))
+        tier = _norm(p.get("Legacy Tier"))
+        display = p.get("Display Order")
 
-        if opener is None:
-            # Absolute last resort – should almost never happen
-            opener, opener_shift, emp_545 = take_from_pool(emp_545, "5:45 AM")
-
-        if opener is not None:
-            emp_name = opener[name_col]
-            emp_id = opener[id_col]
-            lunch = pick_balanced_lunch(opener_shift, lunch_counts)
-            if opener_shift == "3:45 AM":
-                status = "OK – Divest opened by 3:45"
-                notes = "Opens at 3:45 AM. May be tapped out by 5:45 AM staff."
-            else:
-                status = "OPENED BY 5:45 (fallback)"
-                notes = "No 3:45 available – opened by 5:45."
-        else:
-            emp_name = ""
-            emp_id = ""
-            lunch = ""
-            status = "UNFILLED – DIVEST HARD FAIL"
-            notes = "CRITICAL: No early staff left for Divest."
-
-        results.append({
-            "Pos #": pos_id,
-            "Area": area,
-            "Position Name": pname,
-            "Tier": tier,
-            "Assigned Employee": emp_name,
-            "Employee ID": emp_id,
-            "Shift": opener_shift or "",
-            "Assigned Lunch": lunch,
-            "Break Relief Agent": "",
-            "Relief From Position": "",
-            "Relief Lunch": "",
-            "Handoff / Notes": notes,
-            "Status": status
-        })
-
-    # --------------------------------------------------
-    # 2. Other Tier 1 positions
-    # --------------------------------------------------
-    other_tier1 = pos[(pos["Tier"] == "Tier 1") & (~pos["Position #"].isin(DIVEST_IDS))]
-
-    for _, p in other_tier1.iterrows():
-        pos_id = p["Position #"]
-        area = str(p.get("Area", "")).strip()
-        pname = p.get("Position Name", "")
-        tier = "Tier 1"
-
-        assigned, assigned_shift = None, None
-
-        # Prefer early shifts
-        for pool_name, shift_name in [("345", "3:45 AM"), ("545", "5:45 AM"), ("other", None)]:
-            if pool_name == "345":
-                assigned, assigned_shift, emp_345 = take_from_pool(emp_345, "3:45 AM")
-            elif pool_name == "545":
-                assigned, assigned_shift, emp_545 = take_from_pool(emp_545, "5:45 AM")
-            else:
-                assigned, assigned_shift, emp_other = take_from_pool(emp_other, None)
-            if assigned is not None:
-                break
-
-        if assigned is not None:
-            emp_name = assigned[name_col]
-            emp_id = assigned[id_col]
-            lunch = pick_balanced_lunch(assigned_shift, lunch_counts)
-            status = "OK"
-        else:
-            emp_name = ""
-            emp_id = ""
-            lunch = ""
-            status = "UNFILLED"
-
-        results.append({
-            "Pos #": pos_id,
-            "Area": area,
-            "Position Name": pname,
-            "Tier": tier,
-            "Assigned Employee": emp_name,
-            "Employee ID": emp_id,
-            "Shift": assigned_shift or "",
-            "Assigned Lunch": lunch,
-            "Break Relief Agent": "",
-            "Relief From Position": "",
-            "Relief Lunch": "",
-            "Handoff / Notes": "",
-            "Status": status
-        })
-
-    # --------------------------------------------------
-    # 3. Lower-tier positions
-    # --------------------------------------------------
-    lower = pos[~pos["Tier"].isin(["Tier 1"])]
-    remaining = pd.concat([emp_345, emp_545, emp_other], ignore_index=True)
-
-    for _, p in lower.iterrows():
-        pos_id = p["Position #"]
-        area = str(p.get("Area", "")).strip()
-        pname = p.get("Position Name", "")
-        tier = p.get("Tier", "")
-
-        assigned, assigned_shift, remaining = take_from_pool(remaining, None)
-
-        if assigned is not None:
-            emp_name = assigned[name_col]
-            emp_id = assigned[id_col]
-            lunch = pick_balanced_lunch(assigned_shift, lunch_counts)
-            status = "OK"
-        else:
-            emp_name = ""
-            emp_id = ""
-            lunch = ""
-            status = "UNFILLED"
-
-        results.append({
-            "Pos #": pos_id,
-            "Area": area,
-            "Position Name": pname,
-            "Tier": tier,
-            "Assigned Employee": emp_name,
-            "Employee ID": emp_id,
-            "Shift": assigned_shift or "",
-            "Assigned Lunch": lunch,
-            "Break Relief Agent": "",
-            "Relief From Position": "",
-            "Relief Lunch": "",
-            "Handoff / Notes": "",
-            "Status": status
-        })
-
-    board = pd.DataFrame(results)
-
-    # --------------------------------------------------
-    # 4. Break relief – same Area, Tier 4 → 3 → 2, different lunch preferred
-    # --------------------------------------------------
-    tier1_indices = board[board["Tier"] == "Tier 1"].index.tolist()
-
-    # Build candidate lists per area, ordered by preferred tier
-    lower_board = board[board["Tier"].isin(["Tier 2", "Tier 3", "Tier 4"])].copy()
-
-    def tier_rank(t):
-        return {"Tier 4": 0, "Tier 3": 1, "Tier 2": 2}.get(str(t), 9)
-
-    lower_board["_tier_rank"] = lower_board["Tier"].map(tier_rank)
-    lower_board = lower_board.sort_values(["Area", "_tier_rank", "Pos #"])
-
-    used_relief = set()
-
-    for idx in tier1_indices:
-        primary_lunch = board.at[idx, "Assigned Lunch"]
-        primary_area = str(board.at[idx, "Area"]).strip()
-
-        if not board.at[idx, "Assigned Employee"] or not primary_lunch:
-            if "UNFILLED" not in str(board.at[idx, "Status"]):
-                board.at[idx, "Status"] = "NO RELIEF"
+        is_survey = "survey" in area.lower() or "surveyor" in pname.lower()
+        if is_survey and not surveys_needed:
+            assignment[pname] = {
+                "Pos #": display,
+                "Area": area,
+                "Position Name": pname,
+                "Tier": tier or "Survey",
+                "Start Rule": rule,
+                "Assigned Employee": "NOT NEEDED",
+                "Shift": "",
+                "Assigned Lunch": "",
+                "Status": "SURVEYS OFF",
+                "Notes": "Survey flag is N",
+            }
             continue
 
-        # Candidates in same area, Tier 4 first
-        candidates = lower_board[
-            (lower_board["Area"] == primary_area) &
-            (~lower_board.index.isin(used_relief)) &
-            (lower_board["Assigned Employee"] != "")
+        person = None
+        shift = ""
+        notes = ""
+
+        if "HARD 3:45" in rule.upper():
+            person = take_eligible(am_345, pname)
+            shift = "3:45 AM"
+            notes = "HARD 3:45 OPEN"
+            if person is None:
+                person = take_eligible(am_545, pname)
+                shift = "5:45 AM"
+                notes = "HARD 3:45 OPEN — fallback 5:45"
+        elif "START 5:45" in rule.upper():
+            person = take_eligible(am_545, pname)
+            shift = "5:45 AM"
+            notes = "START 5:45"
+            if person is None:
+                person = take_eligible(am_345, pname)
+                shift = "3:45 AM"
+                notes = "START 5:45 — fallback 3:45 still on duty"
+        elif is_survey:
+            # Prefer survey-qualified 5:45 then 3:45
+            survey_pool = pd.concat([am_545, am_345], ignore_index=True)
+            survey_pool = survey_pool[survey_pool["Survey"].map(_yes)]
+            person = take_eligible(survey_pool, pname)
+            if person is not None:
+                shift = _norm(person["Shift"])
+            notes = "Survey seat"
+        else:
+            person = take_eligible(am_545, pname)
+            if person is None:
+                person = take_eligible(am_345, pname)
+            if person is not None:
+                shift = _norm(person["Shift"])
+            notes = "Optional / zone fill"
+
+        if person is None:
+            assignment[pname] = {
+                "Pos #": display,
+                "Area": area,
+                "Position Name": pname,
+                "Tier": tier,
+                "Start Rule": rule,
+                "Assigned Employee": "UNFILLED",
+                "Shift": "",
+                "Assigned Lunch": "",
+                "Status": "UNFILLED",
+                "Notes": notes or "No eligible AM staff left",
+            }
+            continue
+
+        lunch = pick_lunch(shift, lunch_counts)
+        assignment[pname] = {
+            "Pos #": display,
+            "Area": area,
+            "Position Name": pname,
+            "Tier": tier,
+            "Start Rule": rule,
+            "Assigned Employee": _norm(person["Employee Name"]),
+            "Employee ID": _norm(person["Employee ID"]),
+            "Shift": shift,
+            "Assigned Lunch": lunch,
+            "Status": "ASSIGNED",
+            "Notes": notes,
+        }
+
+    # Relief lookup by position name
+    relief_map = {}
+    for _, row in guide.iterrows():
+        relief_map[_norm(row.get("Position Needing Relief"))] = [
+            _norm(row.get("Primary Relief")),
+            _norm(row.get("Secondary Relief")),
+            _norm(row.get("Tertiary Relief")),
         ]
 
+    rows = []
+    for _, p in pos.sort_values("Display Order").iterrows():
+        pname = _norm(p["Position"])
+        rec = dict(assignment.get(pname, {}))
+        if not rec:
+            continue
+
+        candidates = [c for c in relief_map.get(pname, []) if c]
+        relief_name = ""
+        relief_from = ""
+        relief_lunch = ""
+        status = rec.get("Status", "")
+
+        if rec.get("Assigned Employee") in {"UNFILLED", "NOT NEEDED"}:
+            rec["Break Relief Agent"] = ""
+            rec["Relief From Position"] = ""
+            rec["Relief Lunch"] = ""
+            rows.append(rec)
+            continue
+
+        if not candidates or candidates[0].lower().startswith("no relief"):
+            rec["Break Relief Agent"] = "No Relief Needed"
+            rec["Relief From Position"] = ""
+            rec["Relief Lunch"] = ""
+            rec["Status"] = "OK"
+            rows.append(rec)
+            continue
+
+        primary_lunch = rec.get("Assigned Lunch", "")
         found = False
-
-        # Pass 1: different lunch
-        for ridx, crow in candidates.iterrows():
-            if crow["Assigned Lunch"] != primary_lunch:
-                board.at[idx, "Break Relief Agent"] = crow["Assigned Employee"]
-                board.at[idx, "Relief From Position"] = crow["Position Name"]
-                board.at[idx, "Relief Lunch"] = crow["Assigned Lunch"]
-                if "Divest" in str(board.at[idx, "Status"]):
-                    board.at[idx, "Status"] = "OK – Divest + Relief"
-                else:
-                    board.at[idx, "Status"] = "OK"
-                used_relief.add(ridx)
+        for cand_pos in candidates:
+            if cand_pos.lower() == "rover/relief":
+                rec["Break Relief Agent"] = "Rover / Relief"
+                rec["Relief From Position"] = "Rover / Relief"
+                rec["Relief Lunch"] = ""
+                rec["Status"] = "OK — Rover"
                 found = True
                 break
+            other = assignment.get(cand_pos)
+            if not other:
+                continue
+            other_name = other.get("Assigned Employee", "")
+            if other_name in {"", "UNFILLED", "NOT NEEDED"}:
+                continue
+            other_lunch = other.get("Assigned Lunch", "")
+            if other_lunch and other_lunch == primary_lunch:
+                continue
+            relief_name = other_name
+            relief_from = cand_pos
+            relief_lunch = other_lunch
+            found = True
+            break
 
-        # Pass 2: same area even if lunch matches
-        if not found:
-            for ridx, crow in candidates.iterrows():
-                board.at[idx, "Break Relief Agent"] = crow["Assigned Employee"]
-                board.at[idx, "Relief From Position"] = crow["Position Name"]
-                board.at[idx, "Relief Lunch"] = crow["Assigned Lunch"]
-                board.at[idx, "Status"] = "SAME LUNCH (same area)"
-                used_relief.add(ridx)
-                found = True
-                break
+        rec["Break Relief Agent"] = relief_name
+        rec["Relief From Position"] = relief_from
+        rec["Relief Lunch"] = relief_lunch
+        if found and relief_name:
+            rec["Status"] = "OK"
+        elif found and rec.get("Status") == "OK — Rover":
+            pass
+        else:
+            rec["Status"] = "NO RELIEF" if not relief_name else rec.get("Status")
+            if not found:
+                rec["Status"] = "NO RELIEF / SAME LUNCH"
+                rec["Notes"] = (rec.get("Notes", "") + " | Relief chain blocked").strip(" |")
 
-        if not found:
-            board.at[idx, "Status"] = "NO RELIEF (no same-area option)"
+        rows.append(rec)
 
-    return board
+    cols = [
+        "Pos #", "Area", "Position Name", "Tier", "Start Rule",
+        "Assigned Employee", "Shift", "Assigned Lunch",
+        "Break Relief Agent", "Relief From Position", "Relief Lunch",
+        "Status", "Notes",
+    ]
+    out = pd.DataFrame(rows)
+    for c in cols:
+        if c not in out.columns:
+            out[c] = ""
+    return out[cols]
+
+
+def build_schedule(employees: pd.DataFrame, positions: pd.DataFrame, relief_guide: pd.DataFrame | None = None, surveys_needed: bool = True) -> pd.DataFrame:
+    """Back-compatible wrapper used by app.py."""
+    if relief_guide is None:
+        relief_guide = pd.DataFrame(columns=["Position Needing Relief", "Primary Relief", "Secondary Relief", "Tertiary Relief"])
+    return build_am_schedule(employees, positions, relief_guide, surveys_needed=surveys_needed)
